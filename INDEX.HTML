@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ATDRL Lab Entry System</title>
+    <!-- Tailwind CSS for Styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React and ReactDOM via CDN -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel for JSX transformation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- QR Code Generator -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <!-- HTML5 QR Code Scanner -->
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        #reader__scan_region video { border-radius: 1.5rem; object-fit: cover; }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- CONFIGURATION ---
+        // PASTE YOUR GOOGLE APPS SCRIPT WEB APP URL HERE:
+        const GAS_URL = "https://script.google.com/macros/s/AKfycbxdMy-NyEcwAh-wsNwfc8AozhpTJAcFCMqYrtcNWjpCiKr5KtG93TQfNAUS_WybOrhw/exec"; 
+        const STAFF_PASSWORD = "8020";
+
+        // --- Components ---
+
+        const Icon = ({ name, className }) => {
+            const [iconHtml, setIconHtml] = useState('');
+            
+            useEffect(() => {
+                if (window.lucide) {
+                    // Try to get icon using camelCase or PascalCase
+                    const iconName = name.charAt(0).toLowerCase() + name.slice(1);
+                    const icon = window.lucide.icons[iconName] || window.lucide.icons[name];
+                    
+                    if (icon && typeof icon.toSvg === 'function') {
+                        // Standard Lucide usage
+                        setIconHtml(icon.toSvg({ class: className }));
+                    } else if (window.lucide.createIcons) {
+                        // Fallback using createIcons for versions where toSvg is not a direct method
+                        const temp = document.createElement('div');
+                        // Convert PascalCase to kebab-case for the data-lucide attribute
+                        const kebabName = name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+                        temp.innerHTML = `<i data-lucide="${kebabName}"></i>`;
+                        window.lucide.createIcons({
+                            target: temp,
+                            attrs: { class: className }
+                        });
+                        setIconHtml(temp.innerHTML);
+                    }
+                }
+            }, [name, className]);
+            
+            return <span className="inline-flex items-center justify-center" dangerouslySetInnerHTML={{ __html: iconHtml }} />;
+        };
+
+        function App() {
+            const [view, setView] = useState('landing');
+            const [user, setUser] = useState(null);
+            const [staffAuth, setStaffAuth] = useState(false);
+            const [scanResult, setScanResult] = useState(null);
+            const [logs, setLogs] = useState([]);
+            const [directory, setDirectory] = useState([]);
+            const [loading, setLoading] = useState(true);
+
+            // Fetch Directory from Google Sheets on Load
+            useEffect(() => {
+                if (!GAS_URL) {
+                    setLoading(false);
+                    return;
+                }
+                
+                fetch(GAS_URL)
+                    .then(res => res.json())
+                    .then(data => {
+                        setDirectory(data);
+                        setLoading(false);
+                    })
+                    .catch(err => {
+                        console.error("Error fetching directory:", err);
+                        setLoading(false);
+                    });
+            }, []);
+
+            const handleUserLogin = (email) => {
+                const formattedEmail = email.trim().toLowerCase();
+                if (!formattedEmail.endsWith("@kau.edu.sa")) {
+                    return { success: false, message: "Only @kau.edu.sa emails allowed." };
+                }
+                const foundUser = directory.find(u => u.email && u.email.toLowerCase() === formattedEmail);
+                if (foundUser) {
+                    setUser(foundUser);
+                    setView('user-qr');
+                    return { success: true };
+                }
+                return { success: false, message: "User not found. Ensure you are registered in the lab sheet." };
+            };
+
+            const validateEntry = async (qrData) => {
+                try {
+                    const parsed = JSON.parse(qrData);
+                    const currentTime = Date.now();
+                    if (currentTime - parsed.timestamp > 300000) {
+                        return { status: 'denied', message: 'QR Code Expired.' };
+                    }
+                    const foundUser = directory.find(u => String(u.id) === String(parsed.id));
+                    
+                    if (!foundUser) return { status: 'denied', message: 'User not found.' };
+                    if (String(foundUser.status).toLowerCase() !== 'active') return { status: 'denied', message: 'Account Inactive.' };
+                    if (String(foundUser.flag).toLowerCase() !== 'ok') return { status: 'denied', message: `Alert: ${foundUser.flag}` };
+
+                    // Log to Local State
+                    const logEntry = { name: foundUser.name, id: foundUser.id, timestamp: new Date().toLocaleString(), status: 'GRANTED' };
+                    setLogs(prev => [logEntry, ...prev]);
+
+                    // Log to Google Sheets
+                    if (GAS_URL) {
+                        fetch(GAS_URL, {
+                            method: 'POST',
+                            mode: 'no-cors', // GAS requires no-cors or redirect handling
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(logEntry)
+                        });
+                    }
+
+                    return { status: 'granted', message: 'Access Granted', data: foundUser };
+                } catch (e) {
+                    return { status: 'denied', message: 'Invalid QR Format.' };
+                }
+            };
+
+            if (loading) {
+                return (
+                    <div className="min-h-screen flex items-center justify-center bg-indigo-700 text-white">
+                        <div className="text-center space-y-4">
+                            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-white mx-auto"></div>
+                            <p className="font-bold">Syncing with Lab Database...</p>
+                        </div>
+                    </div>
+                );
+            }
+
+            return (
+                <div className="min-h-screen flex flex-col">
+                    <header className="bg-indigo-700 text-white p-4 shadow-lg flex justify-between items-center sticky top-0 z-50">
+                        <div className="flex items-center gap-2">
+                            <div className="bg-white p-1 rounded-lg">
+                                <Icon name="QrCode" className="text-indigo-700 w-6 h-6" />
+                            </div>
+                            <h1 className="font-bold text-xl">ATDRL Access</h1>
+                        </div>
+                        {(user || staffAuth) && (
+                            <button onClick={() => { setUser(null); setStaffAuth(false); setView('landing'); }} className="p-2 hover:bg-indigo-600 rounded-full transition-colors">
+                                <Icon name="LogOut" className="w-5 h-5" />
+                            </button>
+                        )}
+                    </header>
+
+                    <main className="max-w-md mx-auto p-6 flex-1 flex flex-col justify-center w-full">
+                        {view === 'landing' && (
+                            <div className="space-y-6">
+                                <div className="text-center">
+                                    <h2 className="text-3xl font-extrabold text-slate-800">ATDRL Lab</h2>
+                                    <p className="text-slate-500">Google Sheets Connected System</p>
+                                    {!GAS_URL && <p className="mt-4 text-amber-600 text-xs font-bold">⚠️ API URL Missing. Please set GAS_URL in code.</p>}
+                                </div>
+                                <button onClick={() => setView('user-login')} className="w-full bg-white border-2 p-6 rounded-2xl flex items-center gap-4 hover:border-indigo-500 hover:shadow-md transition-all">
+                                    <div className="bg-indigo-100 p-3 rounded-xl"><Icon name="User" className="text-indigo-600 w-6 h-6" /></div>
+                                    <div className="text-left font-bold text-lg">Lab Member Portal</div>
+                                </button>
+                                <button onClick={() => setView('staff-login')} className="w-full bg-white border-2 p-6 rounded-2xl flex items-center gap-4 hover:border-indigo-500 hover:shadow-md transition-all">
+                                    <div className="bg-emerald-100 p-3 rounded-xl"><Icon name="ShieldAlert" className="text-emerald-600 w-6 h-6" /></div>
+                                    <div className="text-left font-bold text-lg">Staff Scanner Portal</div>
+                                </button>
+                            </div>
+                        )}
+
+                        {view === 'user-login' && <UserLogin onLogin={handleUserLogin} onBack={() => setView('landing')} />}
+                        {view === 'user-qr' && <UserQR user={user} onBack={() => setView('landing')} />}
+                        {view === 'staff-login' && <StaffLogin onAuth={() => setView('staff-scanner')} onBack={() => setView('landing')} />}
+                        {view === 'staff-scanner' && (
+                            <StaffInterface 
+                                onScan={validateEntry} 
+                                logs={logs} 
+                                directory={directory}
+                                scanResult={scanResult}
+                                setScanResult={setScanResult}
+                            />
+                        )}
+                    </main>
+
+                    <footer className="py-6 text-center text-slate-400 text-xs">
+                        Advanced Technology & Digital Robotics Lab (ATDRL) © 2026
+                    </footer>
+                </div>
+            );
+        }
+
+        function UserLogin({ onLogin, onBack }) {
+            const [email, setEmail] = useState('');
+            const [error, setError] = useState('');
+            return (
+                <div className="w-full space-y-6">
+                    <button onClick={onBack} className="flex items-center text-indigo-600 text-sm font-bold"><Icon name="ChevronLeft" className="w-4 h-4" /> BACK</button>
+                    <h2 className="text-2xl font-bold text-center">Login</h2>
+                    <form onSubmit={(e) => { e.preventDefault(); const res = onLogin(email); if(!res.success) setError(res.message); }} className="space-y-4">
+                        <input type="email" placeholder="username@kau.edu.sa" required className="w-full p-4 rounded-xl border-2 border-slate-200 outline-none" value={email} onChange={(e) => setEmail(e.target.value)} />
+                        {error && <p className="text-red-500 text-xs font-bold">{error}</p>}
+                        <button className="w-full bg-indigo-600 text-white p-4 rounded-xl font-bold">Generate Access Code</button>
+                    </form>
+                </div>
+            );
+        }
+
+        function UserQR({ user }) {
+            const qrRef = useRef(null);
+            const [timeLeft, setTimeLeft] = useState(300);
+
+            useEffect(() => {
+                const generate = () => {
+                    if (qrRef.current) {
+                        qrRef.current.innerHTML = '';
+                        new QRCode(qrRef.current, {
+                            text: JSON.stringify({ id: user.id, timestamp: Date.now() }),
+                            width: 200, height: 200, colorDark: "#1e1b4b"
+                        });
+                    }
+                    setTimeLeft(300);
+                };
+                generate();
+                const timer = setInterval(() => setTimeLeft(prev => prev > 0 ? prev - 1 : (generate(), 300)), 1000);
+                return () => clearInterval(timer);
+            }, [user]);
+
+            return (
+                <div className="text-center space-y-6 animate-in fade-in duration-500">
+                    <div className="bg-white p-8 rounded-3xl shadow-xl border border-slate-100">
+                        <h2 className="text-xl font-bold">{user.name}</h2>
+                        <p className="text-indigo-600 mb-4">Lab {user.lab}</p>
+                        <div className="flex justify-center bg-slate-50 p-4 rounded-2xl border-2 border-dashed border-slate-200 min-h-[232px]">
+                            <div ref={qrRef}></div>
+                        </div>
+                        <p className="mt-4 text-slate-400 text-sm flex items-center justify-center gap-2">
+                            <Icon name="Clock" className="w-4 h-4" /> Expires in {Math.floor(timeLeft/60)}:{(timeLeft%60).toString().padStart(2,'0')}
+                        </p>
+                    </div>
+                </div>
+            );
+        }
+
+        function StaffLogin({ onAuth, onBack }) {
+            const [pass, setPass] = useState('');
+            return (
+                <div className="w-full space-y-6 text-center">
+                    <button onClick={onBack} className="flex items-center text-indigo-600 text-sm font-bold"><Icon name="ChevronLeft" className="w-4 h-4" /> BACK</button>
+                    <div className="bg-emerald-100 w-16 h-16 rounded-2xl flex items-center justify-center mx-auto"><Icon name="Lock" className="text-emerald-600 w-8 h-8" /></div>
+                    <h2 className="text-2xl font-bold">Staff Access</h2>
+                    <form onSubmit={(e) => { e.preventDefault(); if(pass === STAFF_PASSWORD) onAuth(); else alert("Incorrect Password"); }} className="space-y-4">
+                        <input type="password" placeholder="Enter Password" required className="w-full p-4 rounded-xl border-2 border-slate-200 outline-none" value={pass} onChange={(e) => setPass(e.target.value)} />
+                        <button className="w-full bg-emerald-600 text-white p-4 rounded-xl font-bold">Open Scanner</button>
+                    </form>
+                </div>
+            );
+        }
+
+        function StaffInterface({ onScan, logs, directory, scanResult, setScanResult }) {
+            const [tab, setTab] = useState('scan');
+            const [isScanning, setIsScanning] = useState(false);
+
+            useEffect(() => {
+                let html5QrCode = null;
+                if (tab === 'scan' && isScanning && !scanResult) {
+                    html5QrCode = new Html5Qrcode("reader");
+                    html5QrCode.start({ facingMode: "environment" }, { fps: 10, qrbox: 250 }, async (text) => {
+                        const res = await onScan(text);
+                        setScanResult(res);
+                        html5QrCode.stop();
+                        setIsScanning(false);
+                    });
+                }
+                return () => { if(html5QrCode && html5QrCode.isScanning) html5QrCode.stop(); };
+            }, [tab, isScanning, scanResult]);
+
+            return (
+                <div className="w-full space-y-4">
+                    <div className="flex bg-white p-1 rounded-xl shadow-sm border border-slate-200">
+                        {['scan', 'directory', 'logs'].map(t => (
+                            <button key={t} onClick={() => {setTab(t); setScanResult(null);}} className={`flex-1 py-2 rounded-lg text-sm font-bold capitalize ${tab === t ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-500'}`}>{t}</button>
+                        ))}
+                    </div>
+
+                    <div className="min-h-[400px]">
+                        {tab === 'scan' && (
+                            <div>
+                                {!scanResult ? (
+                                    <div className="space-y-4">
+                                        {!isScanning ? (
+                                            <button onClick={() => setIsScanning(true)} className="w-full aspect-square bg-slate-100 rounded-3xl border-2 border-dashed border-slate-300 flex flex-col items-center justify-center gap-4 text-slate-400">
+                                                <Icon name="Camera" className="w-16 h-16" />
+                                                <span className="font-bold">Start Scanner</span>
+                                            </button>
+                                        ) : (
+                                            <div id="reader" className="overflow-hidden rounded-3xl border-2 border-indigo-500 bg-black aspect-square"></div>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className={`p-8 rounded-3xl text-center space-y-6 ${scanResult.status === 'granted' ? 'bg-emerald-50 border-emerald-500' : 'bg-red-50 border-red-500'} border-2`}>
+                                        <div className="mx-auto flex justify-center">{scanResult.status === 'granted' ? <Icon name="CheckCircle" className="w-20 h-20 text-emerald-600" /> : <Icon name="XCircle" className="w-20 h-20 text-red-600" />}</div>
+                                        <h2 className="text-3xl font-black">{scanResult.status === 'granted' ? 'GRANTED' : 'DENIED'}</h2>
+                                        <p className="font-bold text-slate-600">{scanResult.message}</p>
+                                        {scanResult.data && <div className="text-left text-sm p-4 bg-white/60 rounded-xl font-medium"><strong>User:</strong> {scanResult.data.name}<br/><strong>ID:</strong> {scanResult.data.id}</div>}
+                                        <button onClick={() => {setScanResult(null); setIsScanning(true);}} className="w-full bg-slate-800 text-white p-4 rounded-xl font-bold shadow-lg">Scan Next User</button>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {tab === 'directory' && (
+                            <div className="space-y-3">
+                                {directory.map((u, i) => (
+                                    <div key={i} className="bg-white p-4 rounded-2xl shadow-sm border border-slate-100 flex justify-between items-center">
+                                        <div><div className="font-bold">{u.name || 'N/A'}</div><div className="text-xs text-slate-500">ID: {u.id} • Lab {u.lab}</div></div>
+                                        <div className={`text-[10px] font-bold px-2 py-1 rounded uppercase ${String(u.status).toLowerCase() === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{u.status || 'Inactive'}</div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
+                        {tab === 'logs' && (
+                            <div className="space-y-2">
+                                {logs.length === 0 ? <p className="text-center py-20 text-slate-400">No entries logged this session.</p> : 
+                                logs.map((l, i) => (
+                                    <div key={i} className="bg-white p-3 rounded-xl border border-slate-100 flex justify-between items-center">
+                                        <div><div className="font-bold text-sm">{l.name}</div><div className="text-[10px] text-slate-400">{l.timestamp}</div></div>
+                                        <div className="text-emerald-600 font-bold text-xs uppercase">Logged</div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
